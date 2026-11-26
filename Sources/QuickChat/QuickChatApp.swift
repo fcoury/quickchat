@@ -58,7 +58,13 @@ final class ChatPanel: NSPanel {
         state.toggleHistory = { [weak self] in self?.toggleHistory() }
         hotkey.action = { [weak self] in self?.toggle() }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel.isKeyWindow else { return event }
+            guard let self else { return event }
+            if self.state.modelPickerVisible, event.keyCode == 53 {
+                if let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return event }
+                self.state.modelPickerVisible = false
+                return nil
+            }
+            guard self.panel.isKeyWindow else { return event }
             if let recorder = self.panel.firstResponder as? RecorderButton, recorder.recording { return event }
             if self.state.handleFontSizeShortcut(event) { return nil }
             if self.state.handleHistoryShortcut(event) { return nil }
@@ -148,6 +154,7 @@ final class ChatPanel: NSPanel {
         store.focusRequest = UUID()
     }
     private func hide() {
+        state.modelPickerVisible = false
         panel.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
         previousApp?.activate(options: [])

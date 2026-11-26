@@ -45,17 +45,39 @@ For development:
 - Replies render Markdown headings, nested lists, quotes, tables, links, and inline code. Code blocks have syntax colors for common languages, horizontal scrolling, and a Copy button that preserves the source. A subtle **↔ Scroll** hint appears when code extends offscreen. Unknown languages and very large code blocks stay plain text. Short user messages use compact bubbles; prose caps at 720 points while code can use the full 960-point reply column.
 - Right-click a chat to delete it, or right-click the menu-bar icon for settings and Quit.
 
-## ChatGPT sign-in
+## Connecting to OpenAI
+
+Choose **Continue with ChatGPT** or **Use API key…** on the welcome screen. You can keep your ChatGPT accounts and one OpenAI API key in macOS Keychain. Switch with **Use ChatGPT** or **Use API key** in **Settings → Connection** (⌘,). The chat footer shows which method pays for the next request, including retries. QuickChat remembers your selection across restarts and only switches when you choose to.
+
+Click the model name or press **⌘K** to search the active connection’s entire catalog, including **Experimental**. Type a name or ID, use **↑/↓** to highlight a result, and press **Return** to select it. **Esc** closes the picker. Spaces, hyphens, and capitalization are interchangeable, so searching for “GPT 6.2 Sol” finds “gpt-6.2-sol” when available.
+
+Click the **bolt beside the model name** to choose **Standard**, **Fast**, or **Ultrafast** when the model supports accelerated responses. QuickChat remembers your choice for that model and saved connection, including retries. ChatGPT supplies the available tiers in its catalog. With an API key, **Project default** follows the project's setting. When the API catalog only lists model IDs, QuickChat offers the documented speeds for each model and the API checks project access on each request. Accelerated speeds cost more or use more of your plan. [Fast](https://developers.openai.com/api/docs/guides/fast-mode), [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode)
+
+### ChatGPT sign-in
 
 Click **Continue with ChatGPT** and complete authorization in your system browser. QuickChat uses the documented public-client Sign in with ChatGPT flow for local personal/open-source apps. It does not reuse Codex credentials, need an API key, or call ChatGPT's private backend endpoints.
 
 OAuth uses a loopback listener bound to `127.0.0.1`, a fresh state/nonce and PKCE challenge, and an issued per-account client ID. Identity tokens are checked against OpenAI's JWKS, issuer, audience, expiry, nonce, and returning account subject. Accounts, tokens, and the stable host ID are held in macOS Keychain. Refreshes are serialized and rotating tokens saved together. Sign-out attempts remote session revocation and clears local tokens while retaining the account registration.
 
-Available models are discovered from the signed-in account. Each HTTP Responses request streams and uses `store: false`; it sends the conversation context and attached screenshots needed to continue that chat. A request counts as complete only after `response.completed`. Errors, partial responses, cancellation, and interrupted streams remain visible.
-
 Eligible requests use your ChatGPT plan or credits, subject to availability and usage limits. **Manage usage** in Settings opens ChatGPT's usage controls. There is no alternate billing fallback.
 
 Sources: [sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in), [models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference), [session management](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions), [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations), [web search](https://developers.openai.com/api/docs/guides/tools-web-search).
+
+### OpenAI API key
+
+1. **Get a project key** with permission to list models and create responses. Usage is billed to that API project. [Manage API keys](https://platform.openai.com/api-keys)
+2. **Paste the key** into the masked field in Settings and click **Save and use key**. QuickChat lists the project's models before saving the key. A failed check leaves your current connection in place. [Model listing](https://developers.openai.com/api/reference/resources/models/methods/list)
+3. **Choose a model** in the chat toolbar. Each chat remembers its model for each connection method. Choose a model that supports the Responses API and the features you use, such as screenshots or web search. [Model capabilities](https://developers.openai.com/api/docs/models)
+
+The picker shows up to ten recognized public models available to your project. **More models** holds additional public choices. **Experimental** holds other IDs, including fine-tunes and new releases that QuickChat has yet to recognize. [Public model catalog](https://developers.openai.com/api/docs/models/all)
+
+Use **Replace key…** to rotate the saved key or **Remove key** to delete it from this Mac. Removing the active key disconnects QuickChat until you choose a connection. Use **Manage keys** to revoke a key on the OpenAI Platform.
+
+If an API request fails, QuickChat displays the explanation, HTTP status, error code, and request ID when available. It redacts the key from the error text. [API error codes](https://developers.openai.com/api/docs/guides/error-codes)
+
+### Sending messages
+
+Both methods stream Responses requests with `store: false`. Continuing a chat sends its conversation context and attached screenshots through the selected connection. A request counts as complete only after `response.completed`. Errors, partial responses, cancellation, and interrupted streams remain visible.
 
 ## Local data
 

@@ -55,6 +55,7 @@ public struct Conversation: Codable, Identifiable, Sendable {
     public var title = "New chat"
     public var updatedAt = Date()
     public var model = ""
+    public var apiModel: String?
     public var draft = ""
     public var draftAttachments: [Attachment] = []
     public var messages: [Message] = []
@@ -66,8 +67,29 @@ public struct AvailableModel: Decodable, Identifiable, Sendable {
     public var slug: String
     public var display_name: String
     public var visibility: String?
+    let service_tiers: [ServiceTier]?
+    let additional_speed_tiers: [String]?
     public var id: String { slug }
-    public init(slug: String, displayName: String) { self.slug = slug; self.display_name = displayName }
+
+    public init(slug: String, displayName: String) {
+        self.slug = slug
+        display_name = displayName
+        service_tiers = nil
+        additional_speed_tiers = nil
+    }
+
+    init(apiModel: APIModel) {
+        slug = apiModel.id
+        display_name = apiModel.id
+        service_tiers = apiModel.service_tiers
+        additional_speed_tiers = apiModel.additional_speed_tiers
+    }
+}
+
+struct APIModel: Decodable {
+    let id: String
+    var service_tiers: [ServiceTier]?
+    var additional_speed_tiers: [String]?
 }
 
 public struct AppError: LocalizedError, Sendable {

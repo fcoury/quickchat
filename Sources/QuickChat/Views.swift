@@ -14,6 +14,7 @@ enum Theme {
     private let defaults: UserDefaults
     @Published var historyVisible = false
     @Published var settingsVisible = false
+    @Published var modelPickerVisible = false
     @Published var scrollToBottomRequest = UUID()
     @Published private(set) var chatFontSize: CGFloat
     @Published var keepOnTop: Bool {
@@ -66,10 +67,11 @@ struct RootView: View {
     @ObservedObject var window: WindowState
     @ObservedObject var hotkey: GlobalShortcut
     @State private var copyConfirmation: UUID?
+    @State private var focusAPIKey = false
     var body: some View {
         Group {
             if window.settingsVisible {
-                SettingsView(auth: auth, store: store, hotkey: hotkey, window: window) {
+                SettingsView(auth: auth, store: store, hotkey: hotkey, window: window, focusAPIKey: focusAPIKey) {
                     window.settingsVisible = false
                     store.focusRequest = UUID()
                 }
@@ -82,9 +84,10 @@ struct RootView: View {
         .alert("You’re using your ChatGPT plan", isPresented: $auth.showPlanWelcome) {
             Button("Got it") { UserDefaults.standard.set(true, forKey: "planWelcomeShown") }
         } message: { Text("Eligible requests in QuickChat use your ChatGPT plan or available credits. You can manage app usage in ChatGPT settings.") }
-        .task { await store.load(); await store.refreshModels(auth: auth) }
-        .onChange(of: "\(auth.vault.activeID ?? ""):\(auth.connected)") { _, _ in
-            if auth.connected { Task { await store.refreshModels(auth: auth) } } else { store.models = []; store.stop() }
+        .task { await store.load() }
+        .task(id: auth.connection) { await store.refreshModels(auth: auth, ifNeeded: true) }
+        .onChange(of: window.settingsVisible) { _, visible in
+            if !visible { focusAPIKey = false }
         }
     }
     private var chat: some View {
@@ -99,11 +102,11 @@ struct RootView: View {
                 if store.current?.messages.isEmpty != false {
                     welcome
                 } else { TranscriptView(store: store, auth: auth, window: window, fontSize: window.chatFontSize) }
-                if let error = store.error ?? auth.error ?? hotkey.error {
+                if let error = store.error ?? auth.error ?? store.modelError ?? hotkey.error {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
                         Text(error).font(.system(size: 12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        Button { store.error = nil; auth.error = nil; hotkey.error = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Dismiss message")
+                        Button { store.error = nil; auth.error = nil; store.modelError = nil; hotkey.error = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Dismiss message")
                     }.padding(12).background(.orange.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 10)).padding(.horizontal, 18).padding(.bottom, 10)
                 }
                 composer
@@ -114,18 +117,10 @@ struct RootView: View {
     private var toolbar: some View {
         HStack(spacing: 15) {
             if !window.historyVisible { IconButton("sidebar.left", help: "History (⌘B)") { window.toggleHistory?() } }
-            Menu {
-                if store.models.isEmpty { Text(auth.connected ? "Loading available models…" : "Sign in to see available models") }
-                ForEach(store.models) { model in
-                    Button { store.setModel(model.slug) } label: {
-                        if model.slug == store.current?.model { Label(model.display_name, systemImage: "checkmark") } else { Text(model.display_name) }
-                    }
-                }
-                Divider()
-                Button("Refresh models") { Task { await store.refreshModels(auth: auth) } }.disabled(!auth.connected)
-            } label: {
-                HStack(spacing: 8) { Text(store.loadingModels ? "Loading models…" : store.selectedModelName).font(.system(size: 14, weight: .medium)); Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.muted) }
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(store.busy)
+            HStack(spacing: 8) {
+                ModelPicker(store: store, auth: auth, showing: $window.modelPickerVisible)
+                SpeedPicker(store: store)
+            }
             WindowDragArea().frame(minWidth: 24, maxWidth: .infinity, maxHeight: .infinity).help("Drag to move window")
             IconButton(copyConfirmation == nil ? "list.clipboard" : "checkmark",
                        help: copyConfirmation == nil ? "Copy Conversation" : "Conversation Copied") {
@@ -150,8 +145,18 @@ struct RootView: View {
             Text("Ask anything, rewrite some text, or paste a screenshot.")
                 .font(.system(size: 13)).foregroundStyle(Theme.muted)
             if !auth.connected && !store.demo {
-                Button(auth.signingIn ? "Waiting for your browser…" : "Continue with ChatGPT") { auth.signIn(account: auth.active ?? auth.vault.accounts.first) }
-                    .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black).controlSize(.large).disabled(auth.signingIn)
+                HStack(spacing: 12) {
+                    Button(auth.signingIn ? "Waiting for browser…" : "Continue with ChatGPT") { auth.useChatGPT() }
+                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                    Button(auth.vault.apiKey == nil ? "Use API key…" : "Use saved API key") {
+                        if auth.vault.apiKey != nil {
+                            auth.useSavedAPIKey()
+                        } else {
+                            focusAPIKey = true
+                            window.settingsVisible = true
+                        }
+                    }
+                }.disabled(auth.changingAccount || store.checkingAPIKey)
                 if auth.signingIn { Button("Cancel sign-in") { auth.cancelSignIn() }.buttonStyle(.plain).foregroundStyle(Theme.muted) }
             }
             Spacer()
@@ -183,12 +188,21 @@ struct RootView: View {
         }.padding(15).background(Theme.surface).clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.border, lineWidth: 1)).padding(.horizontal, 18)
     }
-    private var canSend: Bool { (!((store.current?.draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || !(store.current?.draftAttachments.isEmpty ?? true)) && (auth.connected || store.demo) && !store.models.isEmpty }
+    private var canSend: Bool { (!((store.current?.draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || !(store.current?.draftAttachments.isEmpty ?? true)) && store.requestProblem(auth: auth) == nil }
     private var composerHeight: CGFloat { min(132, max(46, CGFloat(store.current?.draft.components(separatedBy: "\n").count ?? 1) * (window.chatFontSize + 5) + 8)) }
+    private var connectionLabel: String {
+        switch auth.connection {
+        case .chatGPT: return "Using ChatGPT plan"
+        case .apiKey: return "Using API key"
+        case nil: return "Connect"
+        }
+    }
     private var footer: some View {
         HStack(spacing: 9) {
             Circle().fill(store.demo ? Color.orange : (auth.connected ? Color.green : Theme.muted)).frame(width: 6, height: 6)
-            Button { window.settingsVisible = true } label: { Text(store.demo ? "Preview · no network" : auth.connected ? "Using ChatGPT plan" : "Connect ChatGPT") }.buttonStyle(.plain).fixedSize()
+            Button { window.settingsVisible = true } label: {
+                Text(store.demo ? "Preview · no network" : connectionLabel)
+            }.buttonStyle(.plain).fixedSize()
             Menu {
                 Button { store.setSearch(true) } label: { Label("Auto", systemImage: store.current?.searchEnabled == true ? "checkmark" : "globe") }
                 Button { store.setSearch(false) } label: { Label("Off", systemImage: store.current?.searchEnabled == false ? "checkmark" : "minus") }
@@ -405,8 +419,16 @@ struct SettingsView: View {
     @ObservedObject var store: ChatStore
     @ObservedObject var hotkey: GlobalShortcut
     @ObservedObject var window: WindowState
+    var focusAPIKey = false
     var onClose: () -> Void
-    @State private var signingOut = false
+    @State private var keyInput = ""
+    @State private var replacingKey = false
+    @State private var keyTask: Task<Void, Never>?
+    @FocusState private var keyFocused: Bool
+    private var usingAPIKey: Bool { auth.connection?.usesAPIKey == true }
+    private var usingChatGPT: Bool { auth.connection?.usesAPIKey == false }
+    private var connectionBusy: Bool { auth.changingAccount || store.busy || store.checkingAPIKey || store.demo }
+    private var canSaveKey: Bool { !connectionBusy && !keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -418,7 +440,15 @@ struct SettingsView: View {
             Rectangle().fill(Theme.border).frame(height: 1)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    section("ChatGPT account") { account }
+                    section("Connection") {
+                        account
+                        Rectangle().fill(Theme.border).frame(height: 1).padding(.vertical, 2)
+                        apiKey
+                        if let error = auth.error ?? store.modelError {
+                            Text(error).font(.system(size: 12)).foregroundStyle(.orange).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     section("Window & keyboard") {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -454,6 +484,7 @@ struct SettingsView: View {
                 shortcutHint("⇧↵", "New line")
             }.font(.system(size: 11)).foregroundStyle(Theme.muted).padding(.horizontal, 24).frame(height: 32)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onDisappear(perform: clearKeyInput)
     }
     private var account: some View {
         Group {
@@ -463,14 +494,14 @@ struct SettingsView: View {
                     if auth.vault.accounts.count > 1 {
                         Picker("Account", selection: Binding(get: { auth.vault.activeID ?? auth.vault.accounts[0].id }, set: { auth.select($0) })) {
                             ForEach(auth.vault.accounts) { account in Text(account.email).tag(account.id) }
-                        }.labelsHidden().disabled(store.busy || auth.signingIn || signingOut)
+                        }.labelsHidden().disabled(connectionBusy)
                     } else {
-                        Text(store.demo ? "Preview account" : auth.active?.email ?? "Connect your ChatGPT account")
+                        Text(store.demo ? "Preview account" : auth.chatGPTAccount?.email ?? "ChatGPT account")
                             .font(.system(size: 13, weight: .medium)).lineLimit(1)
                     }
                     HStack(spacing: 6) {
-                        Circle().fill(store.demo ? Color.orange : auth.connected ? Color.green : Theme.muted).frame(width: 5, height: 5)
-                        Text(store.demo ? "Preview · no network" : auth.connected ? "Connected · Using ChatGPT plan" : "Not connected")
+                        Circle().fill(store.demo ? Color.orange : usingChatGPT ? Color.green : Theme.muted).frame(width: 5, height: 5)
+                        Text(store.demo ? "Preview · no network" : usingChatGPT ? "Using ChatGPT plan" : auth.chatGPTAccount?.connected == true ? "ChatGPT account saved" : "Connect to use your ChatGPT plan")
                             .font(.system(size: 11)).foregroundStyle(Theme.muted)
                     }
                 }
@@ -480,24 +511,105 @@ struct SettingsView: View {
                 }.font(.system(size: 12)).foregroundStyle(Theme.muted)
             }
             HStack(spacing: 10) {
-                if auth.connected {
-                    Button(signingOut ? "Signing out…" : "Sign out") {
-                        store.stop(); signingOut = true
-                        Task { await auth.signOut(); signingOut = false }
-                    }.disabled(signingOut || auth.signingIn)
+                if auth.chatGPTAccount?.connected == true {
+                    if !usingChatGPT { Button("Use ChatGPT") { auth.useChatGPT() }.disabled(connectionBusy) }
+                    Button(auth.signingOut ? "Signing out…" : "Sign out") {
+                        if usingChatGPT { store.stop() }
+                        Task { await auth.signOut() }
+                    }.disabled(auth.changingAccount || store.checkingAPIKey)
                 } else {
-                    Button(auth.signingIn ? "Waiting for browser…" : "Continue with ChatGPT") {
-                        auth.signIn(account: auth.active ?? auth.vault.accounts.first)
-                    }.disabled(auth.signingIn || signingOut || store.demo)
+                    Button(auth.signingIn ? "Waiting for browser…" : "Continue with ChatGPT") { auth.useChatGPT() }
+                        .disabled(connectionBusy)
                 }
                 if !auth.vault.accounts.isEmpty {
-                    Button("Add account") { auth.signIn() }.disabled(auth.signingIn || signingOut || store.busy || store.demo)
+                    Button("Add account") { auth.signIn() }.disabled(connectionBusy)
                 }
                 if auth.signingIn { Button("Cancel sign-in") { auth.cancelSignIn() } }
                 Spacer()
             }.controlSize(.small)
-            if let error = auth.error { Text(error).font(.system(size: 12)).foregroundStyle(.orange).textSelection(.enabled) }
         }
+    }
+    private var apiKey: some View {
+        Group {
+            HStack(spacing: 12) {
+                Image(systemName: "key.fill").font(.system(size: 21)).frame(width: 28).foregroundStyle(Theme.muted)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("OpenAI API key").fontWeight(.medium)
+                    HStack(spacing: 6) {
+                        Circle().fill(usingAPIKey ? Color.green : Theme.muted).frame(width: 5, height: 5)
+                        Text(usingAPIKey ? "Using API key · Billed to your API project" : "API key requests are billed to your API project")
+                            .font(.system(size: 11)).foregroundStyle(Theme.muted)
+                    }
+                }
+                Spacer()
+                Link(destination: URL(string: "https://platform.openai.com/api-keys")!) {
+                    Label("Manage keys", systemImage: "arrow.up.right")
+                }.font(.system(size: 12)).foregroundStyle(Theme.muted)
+            }
+            HStack(spacing: 10) {
+                if auth.vault.apiKey == nil || replacingKey {
+                    keyEditor
+                    if replacingKey || store.checkingAPIKey { Button("Cancel", action: clearKeyInput) }
+                } else {
+                    Group {
+                        if !usingAPIKey { Button("Use API key") { auth.useSavedAPIKey() } }
+                        Button("Replace key…") { replacingKey = true }
+                        Button("Remove key", role: .destructive) { auth.removeAPIKey() }
+                            .help("Remove the saved key from this Mac")
+                    }.disabled(connectionBusy)
+                }
+            }.controlSize(.small)
+            if usingAPIKey, !store.models.isEmpty, store.selectedModel == nil {
+                Text("Choose a model in the chat toolbar to start.").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            }
+        }
+    }
+    private var keyEditor: some View {
+        let shape = RoundedRectangle(cornerRadius: 8)
+        return HStack(spacing: 12) {
+            SecureField("OpenAI API key", text: $keyInput, prompt: Text("Paste your API key").foregroundColor(Theme.muted))
+                .textFieldStyle(.plain)
+                .focused($keyFocused)
+                .focusEffectDisabled()
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .background(Theme.background, in: shape)
+                .overlay(shape.strokeBorder(keyFocused ? Color.accentColor : Theme.border, lineWidth: keyFocused ? 1.5 : 1))
+                .disabled(connectionBusy)
+                .onSubmit(saveKey)
+                .onAppear { if focusAPIKey || replacingKey { keyFocused = true } }
+            Button(action: saveKey) {
+                Text(store.checkingAPIKey ? "Checking key…" : "Save and use key")
+                    .fontWeight(.medium)
+                    .foregroundStyle(canSaveKey ? Theme.background : Theme.muted)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(Color.white.opacity(canSaveKey ? 0.94 : 0.08), in: shape)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSaveKey)
+        }
+        .font(.system(size: 13))
+        .padding(.top, 4)
+    }
+    private func saveKey() {
+        guard canSaveKey, keyTask == nil else { return }
+        keyTask = Task {
+            let saved = await store.connectAPIKey(keyInput, auth: auth)
+            guard !Task.isCancelled else { return }
+            keyTask = nil
+            if saved {
+                keyInput = ""
+                replacingKey = false
+                if focusAPIKey { onClose() }
+            }
+        }
+    }
+    private func clearKeyInput() {
+        keyTask?.cancel()
+        keyTask = nil
+        keyInput = ""
+        replacingKey = false
     }
     private var keyboard: some View {
         Group {

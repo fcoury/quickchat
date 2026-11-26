@@ -1,5 +1,24 @@
 import Foundation
 
+public enum ResponseCredential: Sendable {
+    case chatGPT(String)
+    case apiKey(String)
+
+    fileprivate var token: String {
+        switch self {
+        case .chatGPT(let token), .apiKey(let token): return token
+        }
+    }
+
+    fileprivate func redactingSecrets(in value: String) -> String {
+        // OpenAI may quote just the prefix and suffix of a key in its explanation.
+        let masked = token.isEmpty ? value : value.replacingOccurrences(of: token, with: "[redacted]")
+        return masked.replacingOccurrences(
+            of: #"\bsk-[\w*•…-]+(?:\.+[\w*•…-]+)*|(?<![\w-])[\w-]*[*•]{3,}[\w-]*"#,
+            with: "[redacted]", options: .regularExpression)
+    }
+}
+
 public enum StreamUpdate: Sendable {
     case delta(String), searching, finished(text: String, citations: [Citation])
 }
@@ -8,7 +27,7 @@ public struct ResponseAccumulator {
     public private(set) var text = ""
     public private(set) var completed = false
     public init() {}
-    public mutating func consume(_ data: Data) throws -> StreamUpdate? {
+    public mutating func consume(_ data: Data, credential: ResponseCredential? = nil) throws -> StreamUpdate? {
         guard let event = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let type = event["type"] as? String ?? ""
         switch type {
@@ -40,21 +59,35 @@ public struct ResponseAccumulator {
             return .finished(text: text, citations: citations)
         case "response.failed", "response.incomplete":
             let response = event["response"] as? [String: Any] ?? [:]
-            if let error = response["error"] as? [String: Any] { throw Self.apiError(error) }
+            if let error = response["error"] as? [String: Any] { throw Self.apiError(error, credential: credential) }
             throw AppError("The response was incomplete. Your conversation is saved; you can retry.")
-        case "error": throw Self.apiError(event["error"] as? [String: Any] ?? event)
+        case "error": throw Self.apiError(event["error"] as? [String: Any] ?? event, credential: credential)
         default: return nil
         }
     }
     public func requireCompletion() throws {
         if !completed { throw AppError("The connection ended before the response finished. Your partial answer is saved.") }
     }
-    public static func apiError(_ error: [String: Any], status: Int? = nil, requestID: String? = nil) -> AppError {
-        let code = error["code"] as? String ?? error["error"] as? String
-        var message = error["message"] as? String ?? error["detail"] as? String ?? "Request failed\(status.map { " (HTTP \($0))" } ?? "")."
+    public static func apiError(_ error: [String: Any], status: Int? = nil, requestID: String? = nil,
+                                credential: ResponseCredential? = nil) -> AppError {
+        var code = error["code"] as? String ?? error["error"] as? String
+        let reason = [error["message"], error["detail"]]
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        var message = reason ?? "Request failed\(status.map { " (HTTP \($0))" } ?? "")."
         if code == "subscription_sharing_usage_limit_exceeded" { message = "Your ChatGPT plan or app usage limit was reached. Open Manage usage in settings." }
         if code == "subscription_sharing_unsupported_capability" { message += " Try turning web search off or choosing another model." }
+        if case .apiKey = credential {
+            message = reason ?? "OpenAI returned an error without a description."
+            let details = [status.map { "HTTP \($0)" }, code ?? error["type"] as? String].compactMap { $0 }
+            if !details.isEmpty { message += "\n" + details.joined(separator: " · ") }
+        }
         if let requestID { message += "\nRequest ID: \(requestID)" }
+        // Server errors can echo credentials. These messages may be saved in chat history.
+        if let credential {
+            message = credential.redactingSecrets(in: message)
+            code = code.map { credential.redactingSecrets(in: $0) }
+        }
         return AppError(message, code: code)
     }
 }
@@ -85,16 +118,36 @@ public struct SSEDecoder {
     }
 }
 
-public enum ResponsesClient {
-    public static func models(token: String) async throws -> [AvailableModel] {
-        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try check(data, response)
-        struct Catalog: Decodable { var models: [AvailableModel] }
-        return try JSONDecoder().decode(Catalog.self, from: data).models.filter { $0.visibility == "list" }
+public struct ResponsesClient: Sendable {
+    private let session: URLSession
+
+    public init(session: URLSession = URLSession(configuration: .ephemeral)) {
+        self.session = session
     }
-    public static func body(chat: Conversation, images: URL) throws -> Data {
+
+    public func models(credential: ResponseCredential) async throws -> ModelCatalog {
+        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!,
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        try Self.check(data, response, credential: credential)
+        let models: ModelCatalog
+        switch credential {
+        case .chatGPT:
+            struct Catalog: Decodable { let models: [AvailableModel] }
+            let catalog = try JSONDecoder().decode(Catalog.self, from: data)
+            models = ModelCatalog(models: catalog.models.filter { $0.visibility == "list" })
+            guard !models.isEmpty else { throw AppError("This ChatGPT account returned no available models.") }
+        case .apiKey:
+            struct Catalog: Decodable { let data: [APIModel] }
+            let catalog = try JSONDecoder().decode(Catalog.self, from: data)
+            models = ModelCatalog(apiModels: catalog.data)
+            guard !models.isEmpty else { throw AppError("This API project returned no chat models. Check its model access.") }
+        }
+        return models
+    }
+
+    public static func body(chat: Conversation, images: URL, model: String? = nil, speed: ResponseSpeed? = nil) throws -> Data {
         var input: [[String: Any]] = []
         for message in chat.messages where !message.text.isEmpty || !message.attachments.isEmpty {
             if message.role == "assistant" {
@@ -110,24 +163,25 @@ public enum ResponsesClient {
                 input.append(["role": "user", "content": content])
             }
         }
-        var body: [String: Any] = ["model": chat.model, "input": input, "store": false, "stream": true,
+        var body: [String: Any] = ["model": model ?? chat.model, "input": input, "store": false, "stream": true,
             "instructions": "You are a helpful assistant in a quick-access macOS chat app. Be concise and direct unless detail is useful. For rewrites, provide the rewritten text without an unnecessary preamble. Use web search when current information or verification would improve the answer; do not search for ordinary rewriting. Format code with fenced code blocks."]
+        if let tier = speed?.serviceTier { body["service_tier"] = tier }
         if chat.searchEnabled { body["tools"] = [["type": "web_search"]] }
         return try JSONSerialization.data(withJSONObject: body)
     }
-    public static func stream(token: String, body: Data, onUpdate: @escaping @Sendable (StreamUpdate) async -> Void) async throws {
+    public func stream(credential: ResponseCredential, body: Data, onUpdate: @escaping @Sendable (StreamUpdate) async -> Void) async throws {
         var request = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)
         request.httpMethod = "POST"; request.timeoutInterval = 180
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = body
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw AppError("No HTTP response received.") }
         if !(200..<300).contains(http.statusCode) {
             var data = Data()
             for try await byte in bytes { if data.count >= 65536 { break }; data.append(byte) }
-            try check(data, response)
+            try Self.check(data, response, credential: credential)
         }
         var decoder = SSEDecoder()
         var accumulator = ResponseAccumulator()
@@ -135,7 +189,7 @@ public enum ResponsesClient {
         var lastFlush = Date.distantPast
         for try await byte in bytes {
             try Task.checkCancellation()
-            if let data = try decoder.append(byte), let update = try accumulator.consume(data) {
+            if let data = try decoder.append(byte), let update = try accumulator.consume(data, credential: credential) {
                 switch update {
                 case .delta(let delta):
                     pending += delta
@@ -152,12 +206,12 @@ public enum ResponsesClient {
         if !pending.isEmpty { await onUpdate(.delta(pending)) }
         try accumulator.requireCompletion()
     }
-    public static func check(_ data: Data, _ response: URLResponse) throws {
+    public static func check(_ data: Data, _ response: URLResponse, credential: ResponseCredential? = nil) throws {
         guard let http = response as? HTTPURLResponse else { throw AppError("No HTTP response received.") }
         if !(200..<300).contains(http.statusCode) {
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             throw ResponseAccumulator.apiError(obj["error"] as? [String: Any] ?? obj, status: http.statusCode,
-                requestID: http.value(forHTTPHeaderField: "x-request-id"))
+                requestID: http.value(forHTTPHeaderField: "x-request-id"), credential: credential)
         }
     }
 }

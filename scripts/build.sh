@@ -10,6 +10,7 @@ cp "$bin_path/QuickChat" "$bundle/Contents/MacOS/QuickChat.next"
 mv "$bundle/Contents/MacOS/QuickChat.next" "$bundle/Contents/MacOS/QuickChat"
 cp Resources/Info.plist "$bundle/Contents/Info.plist"
 cp Resources/QuickChat.icns "$bundle/Contents/Resources/QuickChat.icns"
+cp -R Sources/QuickChat/SpeedIcons "$bundle/Contents/Resources/"
 # Compile the native icon so Tahoe uses its charcoal canvas instead of placing
 # the legacy padded artwork on a system-provided light tile.
 icon_build="$PWD/.build/icon-assets"

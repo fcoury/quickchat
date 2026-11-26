@@ -13,18 +13,50 @@ struct Account: Codable, Identifiable {
     var expiresAt: Date = .distantPast
     var scopes: [String] = []
     var mayUsePlan: Bool { scopes.contains("chatgpt.tokens.use.direct") }
+    var connected: Bool { accessToken != nil && mayUsePlan }
     var label: String { "\(email) · \(id.suffix(6))" }
 }
+
+struct SavedAPIKey: Codable {
+    let id: UUID
+    let value: String
+
+    init(_ input: String) throws {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw AppError("Paste a single API key without spaces or line breaks.")
+        }
+        id = UUID()
+        value = trimmed
+    }
+}
+
+// Identifies the owner of a model catalog without exposing a secret to SwiftUI.
+enum Connection: Equatable {
+    case chatGPT(String)
+    case apiKey(UUID)
+
+    var usesAPIKey: Bool {
+        if case .apiKey = self { return true }
+        return false
+    }
+}
+
 struct CredentialVault: Codable {
     var accounts: [Account] = []
     var activeID: String?
     var hostID = "urn:uuid:" + UUID().uuidString.lowercased()
+    var apiKey: SavedAPIKey?
+    var usesAPIKey: Bool? // Missing in vaults created before API key support.
 }
 
-enum Keychain {
-    static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "dev.fcoury.QuickChat", kSecAttrAccount as String: "chatgpt-accounts"]
-    static func load() throws -> CredentialVault {
+struct Keychain {
+    var service = "dev.fcoury.QuickChat"
+    var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service, kSecAttrAccount as String: "chatgpt-accounts"]
+    }
+    func load() throws -> CredentialVault {
         var query = query; query[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -32,7 +64,7 @@ enum Keychain {
         guard status == errSecSuccess, let data = result as? Data else { throw AppError("Keychain could not be read (\(status)).") }
         return try JSONDecoder().decode(CredentialVault.self, from: data)
     }
-    static func save(_ vault: CredentialVault) throws {
+    func save(_ vault: CredentialVault) throws {
         let data = try JSONEncoder().encode(vault)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
         if status == errSecItemNotFound {
@@ -48,30 +80,80 @@ enum Keychain {
 @MainActor final class AuthService: ObservableObject {
     @Published private(set) var vault = CredentialVault()
     @Published var signingIn = false
+    @Published private(set) var signingOut = false
     @Published var error: String?
     @Published var showPlanWelcome = false
     private var callback: LoopbackCallback?
     private var signInTask: Task<Void, Never>?
-    private var refreshTask: Task<Account, Error>?
-    var active: Account? { vault.accounts.first { $0.id == vault.activeID } }
-    var connected: Bool { active?.accessToken != nil && active?.mayUsePlan == true }
+    private var refreshTasks: [String: Task<Account, Error>] = [:]
+    private var keychain: Keychain?
+    var chatGPTAccount: Account? { vault.accounts.first { $0.id == vault.activeID } }
+    var changingAccount: Bool { signingIn || signingOut }
+    var connection: Connection? {
+        if vault.usesAPIKey == true { return vault.apiKey.map { .apiKey($0.id) } }
+        guard let account = chatGPTAccount, account.connected else { return nil }
+        return .chatGPT(account.id)
+    }
+    var connected: Bool { connection != nil }
 
-    init(preview: Bool = false) {
+    init(preview: Bool = false, keychain: Keychain = Keychain()) {
         if preview { return }
-        do { vault = try Keychain.load() } catch { self.error = error.localizedDescription }
+        do {
+            vault = try keychain.load()
+            self.keychain = keychain
+        } catch { self.error = error.localizedDescription }
+    }
+    private func commit(_ next: CredentialVault) throws {
+        guard let keychain else { throw AppError("Reopen QuickChat to access your saved credentials in Keychain.") }
+        try keychain.save(next)
+        vault = next
+    }
+    @discardableResult private func updateSelection(_ change: (inout CredentialVault) -> Void) -> Bool {
+        guard !changingAccount else { return false }
+        var next = vault
+        change(&next)
+        do {
+            try commit(next)
+            error = nil
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
     func select(_ id: String) {
-        guard !signingIn, refreshTask == nil else { return }
-        vault.activeID = id
-        do { try Keychain.save(vault) } catch { self.error = error.localizedDescription }
+        guard vault.accounts.contains(where: { $0.id == id }) else { return }
+        updateSelection { $0.activeID = id }
+    }
+    func useChatGPT() {
+        let account = chatGPTAccount ?? vault.accounts.first
+        if let account, account.connected {
+            updateSelection { $0.activeID = account.id; $0.usesAPIKey = false }
+        } else {
+            signIn(account: account)
+        }
+    }
+    func saveAPIKey(_ key: SavedAPIKey) -> Bool {
+        updateSelection {
+            $0.apiKey = key
+            $0.usesAPIKey = true
+        }
+    }
+    func useSavedAPIKey() {
+        guard vault.apiKey != nil else { return }
+        updateSelection { $0.usesAPIKey = true }
+    }
+    func removeAPIKey() {
+        // Removing the active key disconnects without choosing another billing source.
+        updateSelection { $0.apiKey = nil }
     }
     func signIn(account: Account? = nil) {
-        guard !signingIn else { return }
+        guard !changingAccount else { return }
         signingIn = true; error = nil
         signInTask = Task {
             defer { signingIn = false; callback = nil; signInTask = nil }
             do {
-                try Keychain.save(vault) // Persist the stable host ID before opening a browser.
+                try commit(vault) // Persist the stable host ID before opening a browser.
                 let state = try OAuthValidation.random(), nonce = try OAuthValidation.random(), verifier = try OAuthValidation.random()
                 let listener = LoopbackCallback()
                 callback = listener
@@ -99,6 +181,7 @@ enum Keychain {
                 registration.subject = claims["sub"] as! String
                 registration.email = claims["email"] as? String ?? "ChatGPT account"
                 registration = Self.updated(registration, tokens)
+                try Task.checkCancellation()
                 try save(registration, activate: true)
                 if registration.mayUsePlan {
                     if !UserDefaults.standard.bool(forKey: "planWelcomeShown") { showPlanWelcome = true }
@@ -108,10 +191,20 @@ enum Keychain {
         }
     }
     func cancelSignIn() { callback?.cancel(); signInTask?.cancel() }
-    func token() async throws -> String {
-        guard let account = active, account.mayUsePlan, account.accessToken != nil else { throw AppError("Sign in with ChatGPT and enable plan usage first.") }
+    func credential(for selected: Connection) async throws -> ResponseCredential {
+        guard connection == selected else { throw CancellationError() }
+        switch selected {
+        case .apiKey:
+            guard let key = vault.apiKey else { throw CancellationError() }
+            return .apiKey(key.value)
+        case .chatGPT:
+            guard let account = chatGPTAccount, !signingOut else { throw CancellationError() }
+            return .chatGPT(try await token(for: account))
+        }
+    }
+    private func token(for account: Account) async throws -> String {
         if account.expiresAt.timeIntervalSinceNow > 90 { return account.accessToken! }
-        if let refreshTask { return try await refreshTask.value.accessToken! }
+        if let refreshTask = refreshTasks[account.id] { return try await refreshTask.value.accessToken! }
         let task = Task<Account, Error> {
             guard let refresh = account.refreshToken else { throw AppError("Please sign in again to renew your ChatGPT session.") }
             do {
@@ -125,19 +218,25 @@ enum Keychain {
             } catch {
                 let terminal = ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]
                 if let code = (error as? AppError)?.code, terminal.contains(code) { try clearTokens(account) }
+                // Losing the session cancels its catalog task. Keep the reason visible.
+                if chatGPTAccount?.id == account.id, vault.usesAPIKey != true, !connected {
+                    self.error = error.localizedDescription
+                }
                 throw error
             }
         }
-        refreshTask = task
-        defer { refreshTask = nil }
+        refreshTasks[account.id] = task
+        defer { refreshTasks[account.id] = nil }
         return try await task.value.accessToken!
     }
     func signOut() async {
-        guard let account = active else { return }
-        cancelSignIn()
+        guard !changingAccount, let account = chatGPTAccount else { return }
+        signingOut = true
+        error = nil
+        defer { signingOut = false }
         // Wait for an in-flight refresh before revoking the latest rotating token.
-        if let refreshTask { _ = try? await refreshTask.value }
-        let latest = active ?? account
+        if let refreshTask = refreshTasks[account.id] { _ = try? await refreshTask.value }
+        let latest = chatGPTAccount ?? account
         var revoked = latest.refreshToken == nil
         if let token = latest.refreshToken {
             var request = URLRequest(url: URL(string: "https://auth.openai.com/api/accounts/oauth/revoke")!)
@@ -160,8 +259,11 @@ enum Keychain {
     private func save(_ account: Account, activate: Bool) throws {
         var next = vault
         if let i = next.accounts.firstIndex(where: { $0.id == account.id }) { next.accounts[i] = account } else { next.accounts.append(account) }
-        if activate { next.activeID = account.id }
-        try Keychain.save(next); vault = next
+        if activate {
+            next.activeID = account.id
+            if account.connected { next.usesAPIKey = false }
+        }
+        try commit(next)
     }
     private struct Tokens: Decodable {
         var access_token: String; var refresh_token: String?; var id_token: String?

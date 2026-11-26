@@ -7,7 +7,7 @@ let package = Package(
     products: [.executable(name: "QuickChat", targets: ["QuickChat"])],
     targets: [
         .target(name: "QuickChatCore"),
-        .executableTarget(name: "QuickChat", dependencies: ["QuickChatCore"]),
+        .executableTarget(name: "QuickChat", dependencies: ["QuickChatCore"], resources: [.copy("SpeedIcons")]),
         .testTarget(name: "QuickChatCoreTests", dependencies: ["QuickChatCore", "QuickChat"])
     ],
     swiftLanguageModes: [.v5]
